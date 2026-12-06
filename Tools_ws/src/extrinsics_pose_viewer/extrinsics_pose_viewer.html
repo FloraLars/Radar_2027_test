@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>外参位姿</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #121418;
+      color: #e7edf5;
+      font-family: "Noto Sans CJK SC", "Source Han Sans SC", sans-serif;
+    }
+    body {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      min-height: 100%;
+    }
+    #banner {
+      padding: 10px 16px;
+      font-size: 18px;
+      font-weight: 700;
+    }
+    #banner.ok { background: #1d6b3a; }
+    #banner.alarm { background: #a32020; }
+    #banner.idle { background: #3a414c; }
+    #layout {
+      display: grid;
+      grid-template-columns: 1fr 360px;
+      min-height: 0;
+    }
+    #view {
+      position: relative;
+      min-width: 0;
+      min-height: 0;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #hint {
+      position: absolute;
+      left: 12px;
+      bottom: 12px;
+      color: #9aa6b5;
+      font-size: 13px;
+      pointer-events: none;
+    }
+    #panel {
+      overflow: auto;
+      padding: 14px 16px 24px;
+      background: #1b2028;
+      border-left: 1px solid #2c3440;
+    }
+    h2 {
+      margin: 16px 0 6px;
+      font-size: 14px;
+      color: #9ad0ff;
+    }
+    h2:first-child { margin-top: 0; }
+    pre {
+      margin: 0;
+      white-space: pre-wrap;
+      font-family: "Sarasa Mono SC", "Noto Sans Mono CJK SC", monospace;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    @media (max-width: 860px) {
+      #layout { grid-template-columns: 1fr; grid-template-rows: 58vh auto; }
+      #panel { border-left: 0; border-top: 1px solid #2c3440; }
+    }
+  </style>
+</head>
+<body>
+  <div id="banner" class="idle">无残差</div>
+  <div id="layout">
+    <div id="view">
+      <canvas id="scene"></canvas>
+      <div id="hint">拖动旋转，滚轮缩放，右键平移。坐标系为 rm_frame，Z 朝上。</div>
+    </div>
+    <aside id="panel">
+      <h2>场地四元数 xyzw</h2>
+      <pre id="field-quat">—</pre>
+      <h2>场地平移 m</h2>
+      <pre id="field-pos">—</pre>
+      <h2>相机位置 m（field）</h2>
+      <pre id="camera-pos">—</pre>
+      <h2>相机朝向四元数 xyzw（field）</h2>
+      <pre id="camera-quat">—</pre>
+      <h2>光轴方向（field）</h2>
+      <pre id="camera-forward">—</pre>
+      <h2>R 世界到相机</h2>
+      <pre id="matrix-r">—</pre>
+      <h2>t 世界到相机</h2>
+      <pre id="vector-t">—</pre>
+    </aside>
+  </div>
+  <script>
+    const canvas = document.getElementById("scene");
+    const ctx = canvas.getContext("2d");
+    const banner = document.getElementById("banner");
+    let pose = null;
+    let framed = false;
+    const view = {
+      target: [14, 7.5, 0],
+      distance: 40,
+      yaw: 0.9,
+      pitch: 0.55,
+    };
+
+    function fmt(value, digits) {
+      if (value === null || value === undefined || Number.isNaN(Number(value))) return "—";
+      return Number(value).toFixed(digits);
+    }
+
+    function fmtVec(vector, digits) {
+      if (!vector) return "—";
+      return vector.map((value) => fmt(value, digits)).join(", ");
+    }
+
+    function fmtMat(matrix) {
+      if (!matrix) return "—";
+      return matrix.map((row) => row.map((value) => fmt(value, 6).padStart(11)).join(" ")).join("\n");
+    }
+
+    function resize() {
+      const rect = canvas.parentElement.getBoundingClientRect();
+      const ratio = window.devicePixelRatio || 1;
+      canvas.width = Math.max(1, Math.floor(rect.width * ratio));
+      canvas.height = Math.max(1, Math.floor(rect.height * ratio));
+      draw();
+    }
+
+    function eyePosition() {
+      const cp = Math.cos(view.pitch);
+      const sp = Math.sin(view.pitch);
+      return [
+        view.target[0] + view.distance * cp * Math.cos(view.yaw),
+        view.target[1] + view.distance * cp * Math.sin(view.yaw),
+        view.target[2] + view.distance * sp,
+      ];
+    }
+
+    function cameraBasis() {
+      const eye = eyePosition();
+      let forward = [
+        view.target[0] - eye[0],
+        view.target[1] - eye[1],
+        view.target[2] - eye[2],
+      ];
+      const fl = Math.hypot(forward[0], forward[1], forward[2]) || 1;
+      forward = forward.map((value) => value / fl);
+      // right = forward × worldUp(0,0,1)，保证屏幕上方对应场地 +Z。
+      let right = [forward[1], -forward[0], 0];
+      let rl = Math.hypot(right[0], right[1], right[2]);
+      if (rl < 1e-6) {
+        right = [1, 0, 0];
+        rl = 1;
+      }
+      right = right.map((value) => value / rl);
+      const up = [
+        right[1] * forward[2] - right[2] * forward[1],
+        right[2] * forward[0] - right[0] * forward[2],
+        right[0] * forward[1] - right[1] * forward[0],
+      ];
+      return { eye, right, up, forward };
+    }
+
+    function project(point, basis) {
+      const delta = [
+        point[0] - basis.eye[0],
+        point[1] - basis.eye[1],
+        point[2] - basis.eye[2],
+      ];
+      const x = delta[0] * basis.right[0] + delta[1] * basis.right[1] + delta[2] * basis.right[2];
+      const y = delta[0] * basis.up[0] + delta[1] * basis.up[1] + delta[2] * basis.up[2];
+      const z = delta[0] * basis.forward[0] + delta[1] * basis.forward[1] + delta[2] * basis.forward[2];
+      if (z < 0.05) return null;
+      const focal = Math.min(canvas.width, canvas.height) * 0.9;
+      return {
+        x: canvas.width * 0.5 + x / z * focal,
+        y: canvas.height * 0.5 - y / z * focal,
+        z,
+      };
+    }
+
+    function drawLine(a, b, color, width, basis) {
+      const pa = project(a, basis);
+      const pb = project(b, basis);
+      if (!pa || !pb) return;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      ctx.moveTo(pa.x, pa.y);
+      ctx.lineTo(pb.x, pb.y);
+      ctx.stroke();
+    }
+
+    function drawPolygon(points, fill, basis) {
+      const projected = points.map((point) => project(point, basis));
+      if (projected.some((point) => !point)) return;
+      ctx.fillStyle = fill;
+      ctx.beginPath();
+      ctx.moveTo(projected[0].x, projected[0].y);
+      for (let i = 1; i < projected.length; i += 1) ctx.lineTo(projected[i].x, projected[i].y);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    function draw() {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#121418";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      const basis = cameraBasis();
+      for (let x = 0; x <= 28; x += 2) {
+        drawLine([x, 0, 0], [x, 15, 0], "#243041", 1, basis);
+      }
+      for (let y = 0; y <= 15; y += 2) {
+        drawLine([0, y, 0], [28, y, 0], "#243041", 1, basis);
+      }
+      const field = pose && pose.field;
+      if (field && field.corners_rm && field.corners_rm.length === 4) {
+        drawPolygon(field.corners_rm, "rgba(70, 150, 255, 0.28)", basis);
+        const corners = field.corners_rm;
+        drawLine(corners[0], corners[1], "#3ddcff", 3, basis);
+        drawLine(corners[1], corners[2], "#f2f6fb", 2, basis);
+        drawLine(corners[2], corners[3], "#f2f6fb", 2, basis);
+        drawLine(corners[3], corners[0], "#f2f6fb", 2, basis);
+        const origin = field.translation || corners[0];
+        const axis = 2.5;
+        const qx = field.quaternion_xyzw;
+        if (qx) {
+          const rotation = quaternionMatrix(qx);
+          drawLine(origin, add(origin, column(rotation, 0, axis)), "#e5534b", 2, basis);
+          drawLine(origin, add(origin, column(rotation, 1, axis)), "#3dce6e", 2, basis);
+          drawLine(origin, add(origin, column(rotation, 2, axis)), "#4c8dff", 2, basis);
+        }
+      }
+      const arrow = pose && pose.camera && pose.camera.arrow_rm;
+      if (arrow) {
+        drawLine(arrow.origin, arrow.tip, "#ffb020", 3, basis);
+        for (const head of arrow.head || []) drawLine(arrow.tip, head, "#ffb020", 3, basis);
+      }
+    }
+
+    function add(a, b) {
+      return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    }
+
+    function column(matrix, index, scale) {
+      return [matrix[0][index] * scale, matrix[1][index] * scale, matrix[2][index] * scale];
+    }
+
+    function quaternionMatrix(q) {
+      const x = q[0], y = q[1], z = q[2], w = q[3];
+      return [
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+      ];
+    }
+
+    function show(poseData) {
+      pose = poseData;
+      const field = poseData.field || {};
+      const camera = poseData.camera;
+      const extrinsics = poseData.extrinsics || {};
+      if (!framed && field.center_rm) {
+        view.target = field.center_rm.slice();
+        framed = true;
+      }
+      document.getElementById("field-quat").textContent = fmtVec(field.quaternion_xyzw, 4);
+      document.getElementById("field-pos").textContent = fmtVec(field.translation, 3);
+      document.getElementById("camera-pos").textContent = camera ? fmtVec(camera.translation_field, 3) : "等待外参";
+      document.getElementById("camera-quat").textContent = camera ? fmtVec(camera.quaternion_xyzw_field, 4) : "—";
+      document.getElementById("camera-forward").textContent = camera ? fmtVec(camera.forward_field, 3) : "—";
+      document.getElementById("matrix-r").textContent = fmtMat(extrinsics.R);
+      document.getElementById("vector-t").textContent = fmtVec(extrinsics.t, 4);
+      if (extrinsics.residual_px === null || extrinsics.residual_px === undefined) {
+        banner.className = "idle";
+        banner.textContent = "无残差";
+      } else if (extrinsics.alarm) {
+        banner.className = "alarm";
+        banner.textContent = `投影残差过大：${fmt(extrinsics.residual_px, 2)} px（阈值 ${fmt(extrinsics.residual_warn_px, 2)} px）`;
+      } else {
+        banner.className = "ok";
+        banner.textContent = `投影残差：${fmt(extrinsics.residual_px, 2)} px`;
+      }
+      draw();
+    }
+
+    async function poll() {
+      try {
+        const response = await fetch("/pose.json", { cache: "no-store" });
+        if (!response.ok) return;
+        show(await response.json());
+      } catch (error) {
+        banner.className = "idle";
+        banner.textContent = "无法读取位姿";
+      }
+    }
+
+    let dragging = null;
+    canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+    canvas.addEventListener("pointerdown", (event) => {
+      canvas.setPointerCapture(event.pointerId);
+      dragging = { x: event.clientX, y: event.clientY, button: event.button };
+    });
+    canvas.addEventListener("pointermove", (event) => {
+      if (!dragging) return;
+      const dx = event.clientX - dragging.x;
+      const dy = event.clientY - dragging.y;
+      dragging.x = event.clientX;
+      dragging.y = event.clientY;
+      if (dragging.button === 2 || event.shiftKey) {
+        const basis = cameraBasis();
+        const scale = view.distance / Math.min(canvas.clientWidth, canvas.clientHeight);
+        view.target[0] -= (basis.right[0] * dx - basis.up[0] * dy) * scale;
+        view.target[1] -= (basis.right[1] * dx - basis.up[1] * dy) * scale;
+        view.target[2] -= (basis.right[2] * dx - basis.up[2] * dy) * scale;
+      } else {
+        view.yaw -= dx * 0.008;
+        view.pitch = Math.max(-1.2, Math.min(1.2, view.pitch + dy * 0.008));
+      }
+      draw();
+    });
+    canvas.addEventListener("pointerup", () => { dragging = null; });
+    canvas.addEventListener("wheel", (event) => {
+      event.preventDefault();
+      view.distance = Math.max(4, Math.min(120, view.distance * (event.deltaY > 0 ? 1.08 : 0.92)));
+      draw();
+    }, { passive: false });
+
+    window.addEventListener("resize", resize);
+    resize();
+    poll();
+    setInterval(poll, 500);
+  </script>
+</body>
+</html>
