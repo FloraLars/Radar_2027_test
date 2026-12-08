@@ -44,9 +44,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 _RESIDUAL_UNSET = object()
 
-import sys, os
-
-sys.path.append(os.path.join(os.path.dirname(__file__), "..", "model", "pfa_yolov5"))
+import os
 
 
 @dataclass
@@ -220,17 +218,13 @@ class MainEventLoop:
             raise ValueError(f"Unknown tracker type: {self.config['tracker']['type']}")
 
         from fusion.measurement_filter import MeasurementFilter
-        from fusion.vehicle_pipeline import AuxiliaryVehicleBus
         from tracker.CascadeMatchTracker.auxiliary_localizer import AuxiliaryLocalizer
 
         self.aux_localizer = AuxiliaryLocalizer(self.config)
-        self.aux_bus = AuxiliaryVehicleBus()
-        self.aux_bus.start()
         self.measurement_filter = MeasurementFilter()
         self.measurement_filter.start()
         self._refresh_auxiliary_extrinsics_from_main()
-        self.tracker.collect_auxiliary_cars = lambda cars, faction: list(cars)
-        
+
         # warm up
         self.tracker.warmup(warmup_num=10)
 
@@ -578,7 +572,6 @@ class MainEventLoop:
                 self.tracker,
                 self.aux_localizer,
                 self.set_event,
-                aux_bus=self.aux_bus,
                 measurement_filter=self.measurement_filter,
             )
             self._camera_workers.start()
@@ -1347,8 +1340,6 @@ class MainEventLoop:
             self.visualization_worker.close()
         if getattr(self, "measurement_filter", None) is not None:
             self.measurement_filter.stop()
-        if getattr(self, "aux_bus", None) is not None:
-            self.aux_bus.stop()
         if self.lidar_client is not None:
             self.lidar_client.stop()
         if self.lidar_fly_client is not None and self.lidar_fly_client is not self.lidar_client:
@@ -1904,7 +1895,7 @@ class MainEventLoop:
                 observation_monotonic = time.monotonic()
                 cars = recognition.cars
                 car_timings = recognition.car_timings
-                aux_candidates = self.aux_bus.vehicles_near(recognition.stamp)
+                armor_timings = dict(recognition.armor_timings or {})
                 stage_a_ms = (time.perf_counter() - frame_started) * 1000.0
                 published_monotonic = time.monotonic()
                 stage_a_valid_frame_ms = (
@@ -1924,6 +1915,7 @@ class MainEventLoop:
                     "02.5 己方哨兵位置快照（原子模块02.5）": ally_snapshot_ms,
                     "02.6 飞坡雷达点快照（原子模块02.6）": fly_lidar_ms,
                     **car_timings,
+                    **armor_timings,
                     "01-04 A阶段总时间（模块1至4总时间）": stage_a_ms,
                     "A阶段有效帧处理时间（模块2至4总时间）": (
                         stage_a_valid_frame_ms
@@ -1947,7 +1939,6 @@ class MainEventLoop:
                     outpost_alive=outpost_alive,
                     cars=cars,
                     stage_a_timings_ms=freeze_mapping(timings),
-                    aux_candidates=aux_candidates,
                     main_detections=recognition.detections,
                 )
                 replaced = self._pipeline_mailbox.publish_latest(packet)
@@ -1981,7 +1972,7 @@ class MainEventLoop:
                 )
 
     def _pipeline_stage_b_worker(self):
-        """B 阶段：装甲/数字推理、跟踪状态事务以及一致性输出提交。"""
+        """B 阶段：使用主相机已经完成的装甲结果，做跟踪状态事务和输出提交。"""
         last_committed_source = 0
         while True:
             packet = self._pipeline_mailbox.take_latest()
@@ -2006,48 +1997,38 @@ class MainEventLoop:
 
             mailbox_wait_ms = (taken_monotonic - packet.published_monotonic) * 1000.0
             admission_ms = (time.perf_counter() - admission_started) * 1000.0
-            armor_started = time.perf_counter()
             armor_error = None
-            try:
-                if packet.main_detections is not None:
-                    detections = list(packet.main_detections)
-                    armor_timings = {}
-                else:
-                    detections, _, armor_timings = self.tracker.detect_armors(
-                        packet.frame, packet.cars, packet.observation_monotonic
-                    )
-            except Exception as error:
-                armor_error = str(error)
-                self.pipeline_diagnostics.increment("armor_error_total")
-                self.pipeline_diagnostics.increment("stage_b_error_total")
-                logger.exception(
-                    "源帧 %d 装甲识别异常，保留车辆/BoT-SORT 观测继续融合。",
-                    packet.source_sequence,
-                )
-                detections = self.tracker.build_vehicle_only_detections(
-                    packet.cars, packet.observation_monotonic
-                )
+            if packet.main_detections is not None:
+                detections = list(packet.main_detections)
                 armor_timings = {}
-            armor_total_ms = (time.perf_counter() - armor_started) * 1000.0
-            armor_timings.setdefault(
-                "06-08 装甲板与数字神经网络识别（模块6至8总时间）",
-                armor_total_ms,
-            )
+            else:
+                armor_started = time.perf_counter()
+                # try:
+                detections, _, armor_timings = self.tracker.detect_armors(
+                    packet.frame, packet.cars, packet.observation_monotonic
+                )
+                # except Exception as error:
+                #     armor_error = str(error)
+                #     self.pipeline_diagnostics.increment("armor_error_total")
+                #     self.pipeline_diagnostics.increment("stage_b_error_total")
+                #     logger.exception(
+                #         "源帧 %d 装甲识别异常，保留车辆/BoT-SORT 观测继续融合。",
+                #         packet.source_sequence,
+                #     )
+                #     detections = self.tracker.build_vehicle_only_detections(
+                #         packet.cars, packet.observation_monotonic
+                #     )
+                #     armor_timings = {}
+                armor_timings.setdefault(
+                    "06-08 装甲板与数字神经网络识别（模块6至8总时间）",
+                    (time.perf_counter() - armor_started) * 1000.0,
+                )
 
             state_processed = False
             try:
                 effective_faction = self.tracker._effective_faction(packet.faction)
                 preprocess_started = time.perf_counter()
-                from fusion.vehicle_pipeline import build_fused_cars
-
-                cars = build_fused_cars(
-                    self.tracker,
-                    detections,
-                    effective_faction,
-                    packet.lidar_snapshot,
-                    packet.aux_candidates,
-                    None,
-                )
+                cars = self.tracker._build_car_observations(detections, effective_faction)
                 preprocess_ms = (
                     time.perf_counter() - preprocess_started
                 ) * 1000.0

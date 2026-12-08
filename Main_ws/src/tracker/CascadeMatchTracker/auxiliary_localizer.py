@@ -1,11 +1,10 @@
-"""副相机定位。采集仍在各自线程，检测接到主融合之前，并让主相机观测优先。"""
+"""副相机定位。各相机线程独立检测，这里维护外参和投影器。"""
 
 from __future__ import annotations
 
 import logging
 import threading
-import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
@@ -145,35 +144,10 @@ def _extrinsic_yaml(
     return lines
 
 
-def prefer_main_camera(main_cars, aux_cars, gate_m: float):
-    """副相机投影落在主相机投影附近时丢弃，其余观测接在主相机后面。"""
-    gate = float(gate_m)
-    main_points = [
-        np.asarray(car.ray_uwb_2d[:2], dtype=float)
-        for car in main_cars
-        if getattr(car, "ray_uwb_2d", None) is not None
-    ]
-    kept = []
-    next_index = max((int(car.car_index) for car in main_cars), default=-1) + 1
-    for car in aux_cars:
-        ray = getattr(car, "ray_uwb_2d", None)
-        if ray is None:
-            continue
-        point = np.asarray(ray[:2], dtype=float)
-        if not np.isfinite(point).all():
-            continue
-        if any(float(np.linalg.norm(point - main_point)) <= gate for main_point in main_points):
-            continue
-        kept.append(replace(car, car_index=next_index))
-        next_index += 1
-    return list(main_cars) + kept
-
-
 class AuxiliaryLocalizer:
     def __init__(self, config: dict) -> None:
         cfg = config.get("auxiliary_cameras") or {}
         self.enabled = bool(cfg.get("enabled", False))
-        self.gate_m = float(cfg.get("prefer_main_distance_m", 1.5))
         self.projectors: List[Optional[PixelToWorld]] = []
         self._entries: list = []
         self._warned = set()
@@ -243,53 +217,6 @@ class AuxiliaryLocalizer:
             return
         self._warned.add(name)
         logger.warning("%s：%s", name, message)
-
-    def detect_vehicles(self, tracker) -> AuxVehicleSnapshot:
-        if not self.enabled:
-            return AuxVehicleSnapshot((), ())
-        try:
-            from hik_camera.hik import SimpleHikCamera
-        except Exception:
-            return AuxVehicleSnapshot((), ())
-        slots = list(getattr(SimpleHikCamera, "auxiliary_slots", []) or [])
-        candidates = []
-        frames = []
-        for index in range(max(len(self.projectors), len(slots), 2)):
-            if index >= len(slots) or slots[index].camera is None:
-                continue
-            try:
-                image, _stamp = slots[index].camera.get_image_latest(
-                    "localize", timeout=0.0
-                )
-            except Exception:
-                continue
-            if image is None:
-                continue
-            frames.append((index, image))
-            projector = self.projectors[index] if index < len(self.projectors) else None
-            candidates.extend(
-                self._vehicles_from_image(tracker, index, image, projector)
-            )
-        return AuxVehicleSnapshot(candidates, frames)
-
-    def merge(self, tracker, main_cars, faction, candidates=None):
-        if not self.enabled:
-            return list(main_cars)
-        if candidates is None:
-            candidates = self.detect_vehicles(tracker)
-        ready = getattr(candidates, "ready_detections", None)
-        if ready is not None:
-            if not ready:
-                return list(main_cars)
-            aux_cars = tracker._build_car_observations(list(ready), faction)
-            return prefer_main_camera(main_cars, aux_cars, self.gate_m)
-        frames = getattr(candidates, "frames", ())
-        detections = self._detect_armors(tracker, candidates, time.monotonic())
-        self._publish_previews(frames, candidates, detections)
-        if not detections:
-            return list(main_cars)
-        aux_cars = tracker._build_car_observations(detections, faction)
-        return prefer_main_camera(main_cars, aux_cars, self.gate_m)
 
     def _publish_previews(self, frames, candidates, detections) -> None:
         if not frames:

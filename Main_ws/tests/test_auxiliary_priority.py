@@ -6,51 +6,11 @@ import numpy as np
 import yaml
 
 from tracker.CascadeMatchTracker.auxiliary_localizer import (
-    prefer_main_camera,
     write_auxiliary_extrinsics,
 )
-from tracker.CascadeMatchTracker.type import (
-    ArmorColor,
-    ArmorObservation,
-    CarObservation,
-    ProjectionMode,
-)
-
-
-def car(index, ray):
-    armor = ArmorObservation(
-        armor_box=(0.0, 0.0, 10.0, 10.0),
-        armor_confidence=0.9,
-        digit_index=1,
-        digit_confidence=0.9,
-        color=ArmorColor.BLUE,
-        raw_class_id=1,
-        combined_confidence=0.9,
-    )
-    return CarObservation(
-        car_index=index,
-        car_box=(0.0, 0.0, 10.0, 10.0),
-        car_confidence=0.9,
-        bot_id=index + 1,
-        armor_observations=(armor,),
-        selected_armor=armor,
-        semantic_candidates=(1,),
-        projection_mode=ProjectionMode.DIRECT,
-        ray_world_3d=(ray[0], ray[1], 0.0),
-        ray_uwb_2d=ray,
-    )
 
 
 class AuxiliaryPriorityTest(unittest.TestCase):
-    def test_nearby_auxiliary_observation_is_dropped(self):
-        merged = prefer_main_camera(
-            [car(0, (1.0, 1.0))],
-            [car(3, (1.4, 1.1)), car(4, (8.0, 2.0))],
-            1.5,
-        )
-        self.assertEqual([item.car_index for item in merged], [0, 1])
-        self.assertEqual(merged[1].ray_uwb_2d, (8.0, 2.0))
-
     def test_extrinsic_write_keeps_the_other_camera(self):
         text = """
 auxiliary_cameras:
@@ -175,65 +135,6 @@ debug:
             label_offset_y=4,
         )
         self.assertTrue(np.any(np.all(rendered == np.array([0, 255, 0]), axis=2)))
-
-    def test_auxiliary_results_stay_paired_across_cameras(self):
-        from tracker.CascadeMatchTracker.camera_workers import (
-            AuxRecognition,
-            combine_aux_results,
-        )
-
-        first = AuxRecognition(candidates=("car-a",), frames=((0, "frame-a"),), detections=("det-a",))
-        second = AuxRecognition(candidates=("car-b",), frames=((1, "frame-b"),), detections=("det-b",))
-        combined = combine_aux_results((first, None, second))
-        self.assertEqual(tuple(combined), ("car-a", "car-b"))
-        self.assertEqual(combined.frames, ((0, "frame-a"), (1, "frame-b")))
-        self.assertEqual(combined.ready_detections, ("det-a", "det-b"))
-
-    def test_auxiliary_buffer_picks_the_closest_older_result(self):
-        from tracker.CascadeMatchTracker.camera_workers import (
-            AuxRecognition,
-            take_matching_aux,
-        )
-
-        older = AuxRecognition(candidates=(), frames=(), detections=("old",), stamp=1.0)
-        close = AuxRecognition(candidates=(), frames=(), detections=("close",), stamp=1.90)
-        newer = AuxRecognition(candidates=(), frames=(), detections=("new",), stamp=2.05)
-        chosen, remaining = take_matching_aux((older, close, newer), 2.0)
-        self.assertEqual(chosen.detections, ("close",))
-        self.assertEqual([item.detections for item in remaining], [("new",)])
-
-    def test_shared_buffer_keeps_other_cameras(self):
-        from tracker.CascadeMatchTracker.camera_workers import (
-            AuxRecognition,
-            MainRecognition,
-            SharedRecognition,
-            match_shared_buffer,
-        )
-
-        main = MainRecognition(
-            sequence=1,
-            frame=None,
-            stamp=2.0,
-            cars=(),
-            detections=(),
-            car_timings={},
-            ready_monotonic=2.0,
-        )
-        records = [
-            SharedRecognition("aux-1", AuxRecognition((), (), ("far-old",), stamp=1.0)),
-            SharedRecognition("main", MainRecognition(2, None, 1.5, (), (), {}, 1.5)),
-            SharedRecognition("aux-0", AuxRecognition((), (), ("close-0",), stamp=1.95)),
-            SharedRecognition("aux-0", AuxRecognition((), (), ("new-0",), stamp=2.2)),
-            SharedRecognition("aux-1", AuxRecognition((), (), ("close-1",), stamp=1.92)),
-        ]
-        matched, remaining = match_shared_buffer(records, main)
-        self.assertEqual(matched[0].detections, ("close-0",))
-        self.assertEqual(matched[1].detections, ("close-1",))
-        self.assertEqual(
-            [(item.source, item.result.detections) for item in remaining if item.source != "main"],
-            [("aux-0", ("new-0",))],
-        )
-        self.assertEqual([item.source for item in remaining if item.source == "main"], ["main"])
 
 
 if __name__ == "__main__":

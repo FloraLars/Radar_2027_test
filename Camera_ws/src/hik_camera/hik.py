@@ -218,15 +218,7 @@ class SimpleHikCamera(Node):
             return ret
         ret = self.cam.MV_CC_OpenDevice()
         if ret != 0:
-            if ret == MV_E_ACCESS_DENIED:
-                self.get_logger().error(
-                    "Open device failed: camera is occupied. "
-                    "Close MVS / other capture programs, then retry. "
-                    f"Error code: {hex(ret)}"
-                )
-            else:
                 self.get_logger().error(f"Open device failed! Error code: {hex(ret)}")
-            self.cam.MV_CC_DestroyHandle()
         return ret 
 
     def _init_buffer(self):

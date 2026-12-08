@@ -47,7 +47,6 @@ class StageAPacket:
     outpost_alive: int
     cars: Tuple[CarStageItem, ...]
     stage_a_timings_ms: Mapping[str, float]
-    aux_candidates: Tuple[Any, ...] = ()
     main_detections: Optional[Tuple[Any, ...]] = None
 
 

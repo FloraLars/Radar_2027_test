@@ -64,8 +64,6 @@ class _ReplayBuffer:
     ) -> Tuple[np.ndarray | None, float | None]:
         timeout = max(0.0, float(timeout))
         with self._lock:
-            # if group_id not in self._group_last_sequence:
-            #     raise ValueError(f"Group {group_id} not registered")
             deadline = time.monotonic() + timeout
             while True:
                 if (

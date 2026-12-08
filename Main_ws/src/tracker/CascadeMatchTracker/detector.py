@@ -47,41 +47,9 @@ class BaseDetector:
             verbose=car_cfg.get("verbose", False),
         )
 
-        armor_cfg = config["armor_detector"]
-        if armor_cfg["use_enhanced_detector"]:
-            if armor_cfg["armor_detector_type"] == "three_step":
-                from model.armor_detector import ArmorClassifier, ArmorDetectorClassifier
-                from model.armor_light_classifier import ArmorPlateParams
-                from model.pfa_yolov5.predictor import YOLOv5Detector
+        from model.armor_detector import TwoStepArmorDetectorClassifier
 
-                original_detector = YOLOv5Detector(
-                    weights_path=armor_cfg["weights_path"],
-                    device=self.device,
-                    img_size=armor_cfg["img_size"],
-                    augment=False,
-                    visualize=False,
-                    classes_name=armor_cfg["class_names"],
-                    conf_thres=armor_cfg["conf_thres"],
-                    iou_thres=armor_cfg["iou_thres"],
-                    max_det=armor_cfg["max_det"],
-                )
-                classifier = ArmorClassifier(
-                    armor_params=ArmorPlateParams(),
-                    digit_model_type=armor_cfg["digit_model_type"],
-                    digit_weights_path=armor_cfg["digit_weights_path"],
-                    debug=False,
-                )
-                self.armor_detector = ArmorDetectorClassifier(
-                    original_detector,
-                    classifier,
-                    verbose=armor_cfg.get("verbose", False),
-                )
-            else:
-                from model.armor_detector import TwoStepArmorDetectorClassifier
-
-                self.armor_detector = TwoStepArmorDetectorClassifier.from_config(config)
-        else:
-            raise ValueError("新状态机要求 armor_detector.use_enhanced_detector=true")
+        self.armor_detector = TwoStepArmorDetectorClassifier.from_config(config)
 
         digit_cfg = config["digit_detector"]
         self.digit_weight = float(digit_cfg["digit_confidence_weight"])
@@ -340,7 +308,7 @@ class BaseDetector:
         cars: Sequence[CarStageItem],
         observation_monotonic: float,
     ) -> tuple[List[SingleDetectionResult], Optional[np.ndarray], dict[str, float]]:
-        """执行装甲、数字识别和投影（流水线 B 阶段检测部分）。"""
+        """执行装甲、数字识别和投影。主相机在识别线程里调用。"""
         detections: List[SingleDetectionResult] = []
         stage_timings_ms: dict[str, float] = {}
         frame_size = (int(img.shape[1]), int(img.shape[0]))

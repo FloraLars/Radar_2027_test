@@ -1139,9 +1139,6 @@ class CascadeMatchTracker(BaseDetector):
         effective_faction = self._effective_faction(faction)
         stage = time.perf_counter()
         cars = self._build_car_observations(detections, effective_faction)
-        collector = getattr(self, "collect_auxiliary_cars", None)
-        if callable(collector):
-            cars = collector(cars, effective_faction)
         self._record_timing_stat(self.track_timing_stats, "观测预处理与投影", time.perf_counter() - stage)
 
         state_started = time.perf_counter()

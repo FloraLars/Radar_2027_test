@@ -1,7 +1,6 @@
 car_detector:
   weights_path: "weights/car/best.engine" # Path to the car detection model weights
   img_size: 1280
-  # 两台副相机共用的车辆检测引擎。主相机仍用上面的 1280。
   aux_weights_path: "weights/car/best_640.engine"
   aux_img_size: 640
   conf_thres: 0.3   
@@ -13,15 +12,7 @@ car_detector:
 
 armor_detector:
   class_names: ["B1", "B2", "B3", "B4", "B7", "R1", "R2", "R3", "R4", "R7", "G1", "G2", "G3", "G4", "G7"]
-  use_enhanced_detector: true
-  armor_detector_type: "two_step" # three_step, three_step
-
-  ##### Weights and size configuration for three step detector
-  # weights_path: "weights/armor_pfa_dynamic.engine"
-  # img_size: [640, 640]
-  
-  ##### Weights and size configuration for two step detector
-  weights_path: "weights/armor/armor_best.engine" 
+  weights_path: "weights/armor/armor_best.engine"
   img_size: 192
   
   ##### Weights and size configuration END
